@@ -53,12 +53,122 @@ struct RideView:View {
  @StateObject var bt=Trainer(); @AppStorage("ftp") var ftp=300.0; @AppStorage("lt1") var lt1=220.0; @AppStorage("lt2") var lt2=280.0; @AppStorage("appearance") var appearance="System"; @State var steps=[Interval(seconds:120,low:0.4,high:0.4),Interval(seconds:120,low:0.5,high:0.5)]; @State var name="Easy connection test"; @State var elapsed=0; @State var running=false; @State var erg=false; @State var scale=100; @State var samples:[Sample]=[]; @State var importing=false; @State var exporting=false; @State var diagnostics=false; @State var settings=false; @State var message=""; @State var lastTarget = -1; @State var lastSend=Date.distantPast; @State var doc=TextFile(""); @State var filename="Ride.tcx"; @Environment(\.scenePhase) var phase
  let timer=Timer.publish(every:1,on:.main,in:.common).autoconnect()
  var total:Int{steps.reduce(0){$0+$1.seconds}};var current:(Interval,Int)?{var t=elapsed;for s in steps{if t<s.seconds{return(s,t)};t-=s.seconds};return nil};var target:Int{guard let (s,t)=current else{return 0};return Int(min(500,max(0,(s.low+(s.high-s.low)*Double(t)/Double(s.seconds))*ftp*Double(scale)/100)))}
- var carbs:Double{steps.reduce(0){sum,s in sum+(0..<s.seconds).reduce(0.0){a,i in let w=(s.low+(s.high-s.low)*Double(i)/Double(s.seconds))*ftp*Double(scale)/100;return a+(w<=lt1 ? 45.0:60.0)/3600}}}
+ var carbs: Double {
+  var grams: Double = 0
+  let multiplier = ftp * Double(scale) / 100.0
+  for step in steps {
+   for second in 0..<step.seconds {
+    let fraction = Double(second) / Double(step.seconds)
+    let relativePower = step.low + (step.high - step.low) * fraction
+    let watts = relativePower * multiplier
+    let rate: Double = watts <= lt1 ? 45 : 60
+    grams += rate / 3600.0
+   }
+  }
+  return grams
+ }
  func clock(_ s:Int)->String{String(format:"%02d:%02d:%02d",s/3600,s/60%60,s%60)}
  func pause(){running=false;bt.stop();UIApplication.shared.isIdleTimerDisabled=false;persist()}
  func persist(){if let data=try? JSONEncoder().encode(samples){try? data.write(to:URL.documentsDirectory.appendingPathComponent("last-ride.json"),options:.atomic)}}
  func tick(){bt.check();guard running else{return};if erg && (!bt.ready || bt.fault || !bt.connected || bt.power==nil){pause();message="ERG paused: connection, power or control unavailable. Verify trainer resistance.";return};if elapsed>=total{pause();return};if erg && !bt.started {return};if erg && bt.started && (target != lastTarget || Date().timeIntervalSince(lastSend)>10) && bt.pending==nil {bt.target(target);lastTarget=target;lastSend=Date()};samples.append(Sample(time:Date(),power:bt.power,cadence:bt.cadence,hr:bt.hr,second:elapsed));elapsed+=1;if elapsed%10==0{persist()};if elapsed>=total{pause()}}
  func tcx()->String{let iso=ISO8601DateFormatter();let date=iso.string(from:samples.first?.time ?? Date());let points=samples.map{s in "<Trackpoint><Time>\(iso.string(from:s.time))</Time>"+(s.hr.map{"<HeartRateBpm><Value>\($0)</Value></HeartRateBpm>"} ?? "")+(s.cadence.map{"<Cadence>\(Int($0))</Cadence>"} ?? "")+(s.power.map{"<Extensions><TPX xmlns=\"http://www.garmin.com/xmlschemas/ActivityExtension/v2\"><Watts>\($0)</Watts></TPX></Extensions>"} ?? "")+"</Trackpoint>"}.joined();return "<?xml version=\"1.0\"?><TrainingCenterDatabase xmlns=\"http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2\"><Activities><Activity Sport=\"Biking\"><Id>\(date)</Id><Lap StartTime=\"\(date)\"><TotalTimeSeconds>\(samples.count)</TotalTimeSeconds><DistanceMeters>0</DistanceMeters><Calories>0</Calories><Intensity>Active</Intensity><TriggerMethod>Manual</TriggerMethod><Track>\(points)</Track></Lap></Activity></Activities></TrainingCenterDatabase>"}
- var body:some View { NavigationStack { ScrollView { VStack(alignment:.leading,spacing:20){ HStack{Text(bt.status).font(.headline);Spacer();Button("Scan Bluetooth"){bt.scan()}.disabled(running);Button("Disconnect"){pause();bt.disconnect()}.disabled(!bt.connected);Button("Diagnostics"){diagnostics=true}};ForEach(bt.devices,id:\.identifier){p in HStack{Text(p.name ?? p.identifier.uuidString);Spacer();Button("Trainer"){bt.connect(p)}.disabled(running || bt.connected);Button("Heart rate"){bt.connect(p,heartRate:true)}.disabled(running)}};HStack{Button("Request ERG control"){bt.request()}.disabled(running || bt.cp==nil || bt.ready);Toggle("ERG mode",isOn:$erg).disabled(running);Text(bt.ready && bt.rangeKnown ? "Control available" : "Manual mode available").foregroundStyle(.secondary)};Text(name).font(.largeTitle.bold());LazyVGrid(columns:[GridItem(.adaptive(minimum:180))],spacing:12){metric("Power",bt.power.map{"\($0) W"} ?? "—");metric("Target","\(target) W");metric("Cadence",bt.cadence.map{String(format:"%.0f rpm",$0)} ?? "—");metric("Heart rate",bt.hr.map{"\($0) bpm"} ?? "—");metric("Elapsed",clock(elapsed));metric("Interval left",clock(current.map{$0.0.seconds-$0.1} ?? 0))};Chart{ForEach(Array(steps.enumerated()),id:\.offset){i,s in let start=steps.prefix(i).reduce(0){$0+$1.seconds};RectangleMark(xStart:.value("Start",Double(start)/60),xEnd:.value("End",Double(start+s.seconds)/60),yStart:.value("Zero",0),yEnd:.value("Target",(s.low+s.high)/2*ftp*Double(scale)/100)).foregroundStyle(.blue.opacity(0.5))};RuleMark(x:.value("Elapsed",Double(elapsed)/60)).foregroundStyle(.orange)}.frame(height:200);ProgressView(value:Double(elapsed),total:Double(max(1,total)));Text("Fuelling target: \(Int(carbs.rounded())) g • 45 g/h easy, 60 g/h above LT1");if running && elapsed>0 && elapsed%900<30{Text("Fuelling reminder — take your scheduled carbohydrates").foregroundStyle(.orange).font(.headline)};HStack{Button("−5% "){scale=max(50,scale-5)};Text("\(scale)%");Button("+5%"){scale=min(120,scale+5)};Spacer();Button(running ? "Pause / stop ERG" : "Start / resume"){if running{pause()}else{guard elapsed<total else{return};if erg{guard bt.ready,bt.rangeKnown,bt.power != nil else {message="ERG not ready. Request control and pedal first.";return};bt.start()};lastTarget = -1;running=true;UIApplication.shared.isIdleTimerDisabled=true}}.buttonStyle(.borderedProminent);Button("Finish",role:.destructive){pause()}.disabled(!running);Button("Reset",role:.destructive){pause();elapsed=0;samples=[];persist()}.disabled(running)};HStack{Button("Import ZWO"){importing=true}.disabled(running || !samples.isEmpty);Button("Export TCX"){doc=TextFile(tcx());filename="CyclePlanRide.tcx";exporting=true}.disabled(running || samples.isEmpty);Button("Recover last recording"){if let data=try? Data(contentsOf:URL.documentsDirectory.appendingPathComponent("last-ride.json")),let old=try? JSONDecoder().decode([Sample].self,from:data){samples=old;elapsed=old.count;message="Recording recovered — export TCX before starting another workout."}}.disabled(running || !samples.isEmpty);Spacer()};Text(message).foregroundStyle(.orange);Text("If resistance does not decrease after stopping, stop pedalling and disconnect or power off the trainer according to its manual.").font(.caption).foregroundStyle(.secondary)}.padding()}.navigationTitle("CyclePlan Ride").toolbar{Button("Settings"){settings=true}.disabled(running)} }.preferredColorScheme(appearance=="Dark" ? .dark : appearance=="Light" ? .light : nil).onReceive(timer){_ in tick()}.onChange(of:phase){_,p in if p != .active && running{pause()}}.fileImporter(isPresented:$importing,allowedContentTypes:[UTType(filenameExtension:"zwo") ?? .xml,.xml,.data]){result in do{let url=try result.get();let access=url.startAccessingSecurityScopedResource();defer{if access{url.stopAccessingSecurityScopedResource()}};let data=try Data(contentsOf:url);let parser=XMLParser(data:data);let d=WorkoutParser();parser.delegate=d;guard parser.parse(),!d.invalid,!d.steps.isEmpty,d.steps.reduce(0,{$0+$1.seconds})<=43200 else{message="Unsupported or invalid workout";return};steps=d.steps;name=url.deletingPathExtension().lastPathComponent;elapsed=0;message="Workout imported"}catch{message=error.localizedDescription}}.fileExporter(isPresented:$exporting,document:doc,contentType:filename.hasSuffix("tcx") ? (UTType(filenameExtension:"tcx") ?? .xml) : .plainText,defaultFilename:filename){r in if case .failure(let e)=r{message=e.localizedDescription}}.sheet(isPresented:$diagnostics){NavigationStack{ScrollView{Text(bt.log.joined(separator:"\n")).font(.system(.caption,design:.monospaced)).textSelection(.enabled).padding()}.navigationTitle("Bluetooth diagnostics").toolbar{Button("Copy"){UIPasteboard.general.string=bt.log.joined(separator:"\n")};Button("Done"){diagnostics=false}}}}.sheet(isPresented:$settings){NavigationStack{Form{TextField("ZWO FTP",value:$ftp,format:.number);TextField("LT1 watts",value:$lt1,format:.number);TextField("LT2 watts",value:$lt2,format:.number);Picker("Appearance",selection:$appearance){ForEach(["System","Light","Dark"],id:\.self){Text($0)}}}.navigationTitle("Settings").toolbar{Button("Done"){ftp=min(500,max(50,ftp));lt1=min(500,max(1,lt1));lt2=min(500,max(lt1,lt2));settings=false}}}} }
+ @ViewBuilder var connectionHeader: some View {
+ HStack{Text(bt.status).font(.headline)
+ Spacer()
+ Button("Scan Bluetooth"){bt.scan()}.disabled(running)
+ Button("Disconnect"){pause()
+ bt.disconnect()}.disabled(!bt.connected)
+ Button("Diagnostics"){diagnostics=true}}
+ }
+ @ViewBuilder var deviceList: some View {
+ ForEach(bt.devices,id:\.identifier){p in HStack{Text(p.name ?? p.identifier.uuidString)
+ Spacer()
+ Button("Trainer"){bt.connect(p)}.disabled(running || bt.connected)
+ Button("Heart rate"){bt.connect(p,heartRate:true)}.disabled(running)}}
+ }
+ @ViewBuilder var ergControls: some View {
+ HStack{Button("Request ERG control"){bt.request()}.disabled(running || bt.cp==nil || bt.ready)
+ Toggle("ERG mode",isOn:$erg).disabled(running)
+ Text(bt.ready && bt.rangeKnown ? "Control available" : "Manual mode available").foregroundStyle(.secondary)}
+ }
+ @ViewBuilder var workoutTitle: some View {
+ Text(name).font(.largeTitle.bold())
+ }
+ @ViewBuilder var metrics: some View {
+ LazyVGrid(columns:[GridItem(.adaptive(minimum:180))],spacing:12){metric("Power",bt.power.map{"\($0) W"} ?? "—")
+ metric("Target","\(target) W")
+ metric("Cadence",bt.cadence.map{String(format:"%.0f rpm",$0)} ?? "—")
+ metric("Heart rate",bt.hr.map{"\($0) bpm"} ?? "—")
+ metric("Elapsed",clock(elapsed))
+ metric("Interval left",clock(current.map{$0.0.seconds-$0.1} ?? 0))}
+ }
+ var profile: some View {
+  Chart {
+   ForEach(Array(steps.enumerated()), id: \.offset) { item in
+    let start = steps.prefix(item.offset).reduce(0) { $0 + $1.seconds }
+    let step = item.element
+    let startMinutes = Double(start) / 60.0
+    let endMinutes = Double(start + step.seconds) / 60.0
+    let watts = (step.low + step.high) / 2.0 * ftp * Double(scale) / 100.0
+    RectangleMark(xStart: .value("Start", startMinutes), xEnd: .value("End", endMinutes), yStart: .value("Zero", 0.0), yEnd: .value("Target", watts)).foregroundStyle(.blue.opacity(0.5))
+   }
+   RuleMark(x: .value("Elapsed", Double(elapsed) / 60.0)).foregroundStyle(.orange)
+  }.frame(height: 200)
+ }
+ @ViewBuilder var fuelPanel: some View {
+ ProgressView(value:Double(elapsed),total:Double(max(1,total)))
+ Text("Fuelling target: \(Int(carbs.rounded())) g • 45 g/h easy, 60 g/h above LT1")
+ if running && elapsed>0 && elapsed%900<30{Text("Fuelling reminder — take your scheduled carbohydrates").foregroundStyle(.orange).font(.headline)}
+ }
+ @ViewBuilder var rideControls: some View {
+ HStack{Button("−5% "){scale=max(50,scale-5)}
+ Text("\(scale)%")
+ Button("+5%"){scale=min(120,scale+5)}
+ Spacer()
+ Button(running ? "Pause / stop ERG" : "Start / resume"){if running{pause()}else{guard elapsed<total else{return}
+ if erg{guard bt.ready,bt.rangeKnown,bt.power != nil else {message="ERG not ready. Request control and pedal first."
+ return}
+ bt.start()}
+ lastTarget = -1
+ running=true
+ UIApplication.shared.isIdleTimerDisabled=true}}.buttonStyle(.borderedProminent)
+ Button("Finish",role:.destructive){pause()}.disabled(!running)
+ Button("Reset",role:.destructive){pause()
+ elapsed=0
+ samples=[]
+ persist()}.disabled(running)}
+ }
+ @ViewBuilder var fileControls: some View {
+ HStack{Button("Import ZWO"){importing=true}.disabled(running || !samples.isEmpty)
+ Button("Export TCX"){doc=TextFile(tcx())
+ filename="CyclePlanRide.tcx"
+ exporting=true}.disabled(running || samples.isEmpty)
+ Button("Recover last recording"){if let data=try? Data(contentsOf:URL.documentsDirectory.appendingPathComponent("last-ride.json")),let old=try? JSONDecoder().decode([Sample].self,from:data){samples=old
+ elapsed=old.count
+ message="Recording recovered — export TCX before starting another workout."}}.disabled(running || !samples.isEmpty)
+ Spacer()}
+ }
+ @ViewBuilder var footer: some View {
+ Text(message).foregroundStyle(.orange)
+ Text("If resistance does not decrease after stopping, stop pedalling and disconnect or power off the trainer according to its manual.").font(.caption).foregroundStyle(.secondary)
+ }
+ var diagnosticsPanel: some View { NavigationStack{ScrollView{Text(bt.log.joined(separator:"\n")).font(.system(.caption,design:.monospaced)).textSelection(.enabled).padding()}.navigationTitle("Bluetooth diagnostics").toolbar{Button("Copy"){UIPasteboard.general.string=bt.log.joined(separator:"\n")};Button("Done"){diagnostics=false}}} }
+ var settingsPanel: some View { NavigationStack{Form{TextField("ZWO FTP",value:$ftp,format:.number);TextField("LT1 watts",value:$lt1,format:.number);TextField("LT2 watts",value:$lt2,format:.number);Picker("Appearance",selection:$appearance){ForEach(["System","Light","Dark"],id:\.self){Text($0)}}}.navigationTitle("Settings").toolbar{Button("Done"){ftp=min(500,max(50,ftp));lt1=min(500,max(1,lt1));lt2=min(500,max(lt1,lt2));settings=false}}}} 
+ var body: some View {
+ NavigationStack { ScrollView { VStack(alignment: .leading, spacing: 20) {
+connectionHeader
+deviceList
+ergControls
+workoutTitle
+metrics
+profile
+fuelPanel
+rideControls
+fileControls
+footer
+ }.padding() }.navigationTitle("CyclePlan Ride").toolbar { Button("Settings") { settings = true }.disabled(running) } }
+ .preferredColorScheme(appearance=="Dark" ? .dark : appearance=="Light" ? .light : nil).onReceive(timer){_ in tick()}.onChange(of:phase){_,p in if p != .active && running{pause()}}.fileImporter(isPresented:$importing,allowedContentTypes:[UTType(filenameExtension:"zwo") ?? .xml,.xml,.data]){result in do{let url=try result.get();let access=url.startAccessingSecurityScopedResource();defer{if access{url.stopAccessingSecurityScopedResource()}};let data=try Data(contentsOf:url);let parser=XMLParser(data:data);let d=WorkoutParser();parser.delegate=d;guard parser.parse(),!d.invalid,!d.steps.isEmpty,d.steps.reduce(0,{$0+$1.seconds})<=43200 else{message="Unsupported or invalid workout";return};steps=d.steps;name=url.deletingPathExtension().lastPathComponent;elapsed=0;message="Workout imported"}catch{message=error.localizedDescription}}.fileExporter(isPresented:$exporting,document:doc,contentType:filename.hasSuffix("tcx") ? (UTType(filenameExtension:"tcx") ?? .xml) : .plainText,defaultFilename:filename){r in if case .failure(let e)=r{message=e.localizedDescription}}.sheet(isPresented: $diagnostics) { diagnosticsPanel }
+ .sheet(isPresented: $settings) { settingsPanel }
+ }
  func metric(_ label:String,_ value:String)->some View{VStack(alignment:.leading){Text(label).foregroundStyle(.secondary);Text(value).font(.system(size:36,weight:.bold,design:.rounded)).monospacedDigit()}.frame(maxWidth:.infinity,alignment:.leading).padding().background(.thinMaterial,in:RoundedRectangle(cornerRadius:12))}
 }
